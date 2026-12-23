@@ -1,0 +1,22 @@
+# Local server data: SQLite database, uploaded films, segments, export files.
+# Recreated automatically on first start; never commit your own uploads.
+backend/storage/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Environment files and secrets
+.env
+.env.*
+
+# Logs
+*.log
+
+# Editors and OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

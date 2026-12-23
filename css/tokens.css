@@ -1,0 +1,115 @@
+/* ==========================================================
+   DESIGN TOKENS
+   Every colour, font size and spacing value lives here.
+   Change a value once and the whole app follows.
+   Dark is the default theme. [data-theme="light"] overrides
+   the same names.
+   ========================================================== */
+
+:root {
+  /* Surfaces, darkest to lightest */
+  --bg-app: #0f1116;
+  --bg-1: #161921;
+  --bg-2: #1d212b;
+  --bg-3: #262b37;
+  --bg-input: #101318;
+  --bg-well: #0a0c10;          /* video monitor: stays dark in both themes */
+  --line: #2b3040;
+  --line-strong: #3d4459;
+
+  /* Text */
+  --text: #e8eaf0;
+  --text-2: #aab1c0;
+  --text-3: #8a93a5;
+
+  /* Brand and interaction */
+  --accent: #7c6cff;
+  --accent-strong: #6a58f2;
+  --accent-text: #b5acff;
+  --on-accent: #ffffff;
+  --focus: #5fd4c4;
+  --wave: #5fd4c4;
+  --playhead: #ff5a4d;
+
+  /* Status tones: text colour plus a soft background */
+  --ok: #34c48a;      --ok-bg: rgba(52, 196, 138, 0.14);
+  --info: #4da3ff;    --info-bg: rgba(77, 163, 255, 0.14);
+  --warn: #f0b429;    --warn-bg: rgba(240, 180, 41, 0.14);
+  --bad: #ff6b6b;     --bad-bg: rgba(255, 107, 107, 0.14);
+  --violet: #a58bff;  --violet-bg: rgba(165, 139, 255, 0.16);
+  --muted: #8b93a1;   --muted-bg: rgba(139, 147, 161, 0.14);
+
+  /* Speaker colours, assigned in order */
+  --spk-1: #5fd4c4;
+  --spk-2: #f78fb3;
+  --spk-3: #ffb86b;
+  --spk-4: #8fd16b;
+  --spk-5: #6fb3ff;
+  --spk-6: #d3a4ff;
+
+  /* Shape and depth */
+  --shadow-1: 0 1px 2px rgba(0, 0, 0, 0.35);
+  --shadow-2: 0 16px 48px rgba(0, 0, 0, 0.5);
+  --radius-1: 4px;
+  --radius-2: 6px;
+  --radius-3: 10px;
+
+  /* Type scale (dense, desktop first) */
+  --font-ui: "Segoe UI Variable", "Segoe UI", "Nirmala UI", system-ui, -apple-system, Arial, sans-serif;
+  --font-mono: "Cascadia Mono", "Cascadia Code", Consolas, ui-monospace, monospace;
+  --fs-xs: 11px;
+  --fs-sm: 12px;
+  --fs-base: 13px;
+  --fs-md: 14px;
+  --fs-lg: 16px;
+  --fs-xl: 20px;
+  --fs-2xl: 26px;
+
+  /* Spacing on a 4px grid */
+  --s1: 4px;
+  --s2: 8px;
+  --s3: 12px;
+  --s4: 16px;
+  --s5: 20px;
+  --s6: 24px;
+  --s8: 32px;
+
+  /* Controls */
+  --ctl-h: 30px;
+  --topbar-h: 48px;
+
+  color-scheme: dark;
+}
+
+[data-theme="light"] {
+  --bg-app: #f3f4f7;
+  --bg-1: #ffffff;
+  --bg-2: #f7f8fa;
+  --bg-3: #eceef3;
+  --bg-input: #ffffff;
+  --line: #dde1ea;
+  --line-strong: #c3c9d6;
+
+  --text: #171a21;
+  --text-2: #444b5a;
+  --text-3: #5d6576;
+
+  --accent: #5b4bdb;
+  --accent-strong: #4c3ccc;
+  --accent-text: #4c3ccc;
+  --focus: #0f8f7f;
+  --wave: #0f8f7f;
+  --playhead: #d9372b;
+
+  --ok: #13794d;      --ok-bg: rgba(19, 121, 77, 0.10);
+  --info: #1f6fd1;    --info-bg: rgba(31, 111, 209, 0.10);
+  --warn: #8a5a00;    --warn-bg: rgba(240, 180, 41, 0.18);
+  --bad: #c8353a;     --bad-bg: rgba(200, 53, 58, 0.10);
+  --violet: #6a4fd8;  --violet-bg: rgba(106, 79, 216, 0.10);
+  --muted: #5d6576;   --muted-bg: rgba(93, 101, 118, 0.12);
+
+  --shadow-1: 0 1px 2px rgba(20, 24, 33, 0.08);
+  --shadow-2: 0 16px 48px rgba(20, 24, 33, 0.18);
+
+  color-scheme: light;
+}

@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Vox Nova</title>
+  <link rel="stylesheet" href="css/tokens.css">
+  <link rel="stylesheet" href="css/components.css">
+  <link rel="stylesheet" href="css/pages.css">
+  <link rel="stylesheet" href="css/editor.css">
+  <link rel="icon" href="data:,">
+</head>
+<body>
+  <a class="skip-link" href="#view">Skip to content</a>
+
+  <!-- Global top bar: brand, main navigation, breadcrumbs, theme and help -->
+  <header class="topbar">
+    <a class="brand" href="#/" aria-label="Vox Nova home">
+      <span class="brand-mark" aria-hidden="true">V</span>
+      <span>Vox Nova</span>
+    </a>
+    <nav class="topnav" aria-label="Main">
+      <a href="#/" data-nav="projects">Projects</a>
+      <a href="#/queue" data-nav="queue">Queue</a>
+    </nav>
+    <nav class="crumbs" id="crumbs" aria-label="Breadcrumb"></nav>
+    <div class="topbar-right">
+      <button class="chip-btn" id="demoChip" type="button" hidden>Demo data · reset</button>
+      <button class="icon-btn" id="helpBtn" type="button" aria-label="Keyboard shortcuts" title="Keyboard shortcuts (?)">?</button>
+      <button class="icon-btn" id="themeBtn" type="button" aria-label="Switch theme" title="Switch theme"></button>
+    </div>
+  </header>
+
+  <!-- Every screen renders into <main>. The router swaps its contents. -->
+  <main id="view" class="view" tabindex="-1"></main>
+
+  <div id="toasts" class="toasts" aria-live="polite"></div>
+  <div id="modal-root"></div>
+
+  <script type="module" src="js/app.js"></script>
+</body>
+</html>
