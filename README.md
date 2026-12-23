@@ -2,14 +2,21 @@
 
 A multilingual AI dubbing studio for film editors. Plain HTML, CSS and JavaScript in the browser, with a self-hosted Flask backend, SQLite, ffmpeg and local disk storage. No build step, no npm, no third-party keys in the browser.
 
-**Stage 1: what is real and what is simulated**
+**What is real and what is simulated**
 
 | Part | Today |
 |---|---|
-| Upload (resumable 8 MB pieces), split into segments, playback, editing, approval rules, reopen, export, downloads | **Real.** Real ffmpeg cuts, real waveform, real MP4/MOV/MKV files |
-| Transcription, translation, voice cloning, speech, lip-sync, mix | **Simulated** for now. Every segment finishes "processing" after about 90 seconds so the review workflow can be used for free |
-| Exported voices | **Original audio.** Exports are labelled "original audio" and the editor hides the Original/Dubbed switch. Subtitles are real SRT files made from the edited lines |
-| Transcript text | Placeholder lines ("Line N — edit me"). Edit them to whatever you need for subtitles |
+| Upload (resumable 8 MB pieces), split into segments, playback, editing, approval rules, reopen, export, downloads, export history | **Real.** Real ffmpeg cuts, real waveform, real MP4/MOV/MKV files |
+| Speech-to-text | **Real when installed.** faster-whisper runs locally (model `base`, downloaded once). Falls back to simulated lines if it is missing or finds no speech |
+| Translation | **Real when online.** Google's free endpoint, with MyMemory as fallback and optional LibreTranslate. Falls back to simulated text |
+| Neural voices | **Real when installed.** edge-tts voices per language, needs internet. Exports use the dubbed audio only when every segment of a language has finished its dub; otherwise they keep the original audio and say so |
+| Speaker grouping | **Real.** A lightweight numpy clustering guesses which speaker is talking. You can name the speakers in the Cast sheet |
+| Live Dubbing | **Real when installed.** Microphone to subtitles over a WebSocket (`/ws/live`), optional spoken translation |
+| QA dashboard | **Real.** WER, BLEU, chrF and timing scores against a reference `.srt` you upload. COMET is optional |
+| Screening Room | **Real.** Password-protected share links for finished movies, with expiry, QR codes and revoke. Works on the same Wi-Fi |
+| Lip-sync, voice cloning, music separation | **Simulated.** Not built yet |
+
+Set `VOXNOVA_AI=0` to force the simulated pipeline everywhere. Demo mode (no Flask) is always simulated.
 
 ---
 
@@ -24,6 +31,14 @@ You need three things on the PC:
    ```
    then close and reopen the terminal. (Or download a build from ffmpeg.org and add its `bin` folder to PATH.)
 3. **Chrome** (or Edge).
+
+The AI features need a few free Python packages. Install them once:
+
+```
+python -m pip install -r backend\requirements.txt
+```
+
+The first real transcription downloads the speech model (about 150 MB for `base`). Without the packages the app still runs, using simulated AI.
 
 Then:
 
@@ -60,8 +75,12 @@ Optional settings (set them in the same terminal before `python app.py`):
 | Variable | Default | Meaning |
 |---|---|---|
 | `VOXNOVA_PORT` | `8080` | Port to open in Chrome |
-| `VOXNOVA_HOST` | `127.0.0.1` | Use `0.0.0.0` only if another device on your network should connect (Windows Firewall will then ask) |
+| `VOXNOVA_HOST` | `0.0.0.0` | Listen on the network, so phones on the same Wi-Fi can open Screening Room links. Set `127.0.0.1` to keep the app on this PC only. Windows Firewall will ask the first time |
 | `VOXNOVA_PIPELINE_MS` | `90000` | Simulated time per segment. `4000` makes tests quick |
+| `VOXNOVA_AI` | `1` | `0` turns off every real AI provider |
+| `VOXNOVA_WHISPER_MODEL` | `base` | `small` is more accurate and slower on CPU |
+| `VOXNOVA_LIBRETRANSLATE` | empty | Optional self-hosted LibreTranslate URL, tried before the free web endpoints |
+| `VOXNOVA_AI_TIMEOUT_MS` | `600000` | A stuck AI pass is marked failed after this long |
 
 ### Try it with the sample film
 
@@ -117,14 +136,19 @@ vox-nova/
     screens/
       dashboard.js           project list
       new-project.js         drag-and-drop upload, resumable
-      project-overview.js    segment cards in order
+      project-overview.js    segment cards in order, Cast & glossary, QA link
       segment-editor.js      the working screen for one segment
-      export.js              format, resolution, subtitles, downloads
+      export.js              format, resolution, subtitles, downloads, Screening Room links, export history
       queue.js               live stages, running segments, errors with Retry
+      live.js                Live Dubbing: microphone to subtitles over WebSocket
+      qa.js                  QA dashboard: AI coverage, provider status, scores
+      screening.js           public Screening Room viewer (password, movie player)
   backend/
     app.py                   starts Flask; serves the website and the API on one address
-    api.py                   every route
-    config.py                paths, port, languages, voices, simulated pipeline timings
+    api.py                   every route, including /ws/live
+    ai.py                    real AI providers: faster-whisper, translation, edge-tts, diarization (all optional)
+    metrics.py               WER, BLEU, chrF, timing and reference .srt reader for QA
+    config.py                paths, port, languages, voices, simulated pipeline timings, AI settings
     db.py                    SQLite helper (JSON columns become lists and dicts)
     schema.sql               tables: projects, uploads, segments
     serializers.py           database rows → the JSON shapes the screens expect
@@ -133,7 +157,7 @@ vox-nova/
     pipeline.py              background worker: splits films, moves segments through the steps, renders exports
     errors.py                ApiError → { "error": ..., "code": ... }
     smoke_test.py            end-to-end API test with a real film
-    requirements.txt         Flask
+    requirements.txt         Flask, plus the optional AI and WebSocket packages
     storage/                 created on first start (database, films, segments, exports)
 ```
 
@@ -511,9 +535,31 @@ Response: `{ "id": "seg_5b3cf6_002", "status": "editing" }`. Returns 409 if the 
 
 ---
 
+### Stage 2 routes
+
+These were added with the AI, Live, QA and Screening Room work. All return JSON except the file, QR and WebSocket routes.
+
+| Method | Path | Purpose |
+|---|---|---|
+| GET | `/ai/providers` | Which AI providers are available, and whether live mode is ready |
+| GET / PUT | `/projects/<id>/characters` | Cast sheet: speaker names, descriptions and notes |
+| GET / PUT | `/projects/<id>/glossary` | Protected terms with preferred translations, optionally per language |
+| GET | `/projects/<id>/qa` | QA dashboard: AI coverage, provider status, scores per language |
+| POST | `/projects/<id>/qa/reference` | Upload a reference `.srt` for one language (`{ language, name, text }`) |
+| POST | `/projects/<id>/qa/evaluate` | Score against the reference (`{ language? }`) |
+| GET / POST | `/projects/<id>/screenings` | List or create Screening Room links (`{ password?, expires_hours? }`); creating needs a finished export |
+| POST | `/screenings/<id>/revoke` | Close a link |
+| GET | `/screening/<token>` | Public viewer data (`?key=` after unlocking); lists only movie and subtitle files |
+| POST | `/screening/<token>/unlock` | Check the password, returns a short-lived key |
+| GET | `/screening/<token>/file/<download_id>` | Stream a shared file (needs the key when a password is set) |
+| GET | `/screening/<token>/qr.svg?target=lan\|local` | QR code for the link |
+| WebSocket | `/ws/live` | Live Dubbing: `start`, `chunk`, `stop`, `ping` in; `status`, `subtitle`, `audio`, `error` out |
+
+Screening links are served from this computer while it runs. Phones on the same Wi-Fi need `VOXNOVA_HOST=0.0.0.0` (the default) and an allowed firewall port.
+
 ## Smoke test
 
-`backend/smoke_test.py` exercises the whole API against a running server with a real film: create, upload in pieces, split, edit, approve with warnings, export, download every file, reopen a segment, retry it and regenerate one line. It leaves its project in storage.
+`backend/smoke_test.py` exercises the whole API against a running server with a real film: create, upload in pieces, split, check AI providers, save the cast sheet and glossary, score QA against a reference subtitle file, edit, approve with warnings, export, download every file, check export history, create and unlock a password-protected Screening Room link, close it, reopen a segment, retry it and regenerate one line. It leaves its project in storage.
 
 ```powershell
 # terminal 1
@@ -526,7 +572,7 @@ cd backend
 python smoke_test.py "..\test-assets\small-film.mp4"
 ```
 
-The last line prints `PASS: upload, split, edit, approve, export, download, reopen and retry.` To test a bigger film, pass its path instead; the 130 s, 29 MB test film used during development is not included.
+The last line prints `PASS: upload, split, providers, cast/glossary, QA, edit, approve, export, download, screening, reopen and retry.` To test a bigger film, pass its path instead; the 130 s, 29 MB test film used during development is not included.
 
 ---
 
@@ -546,7 +592,8 @@ The front end still works without Flask: set `USE_MOCK: true` in `js/config.js`,
 
 ## Not built yet
 
-- Real AI providers for transcription, translation, voice cloning, speech and lip-sync. The pipeline steps and the data shapes are already in place (`backend/pipeline.py`, `content.py`), so they can be replaced one at a time.
+- Voice cloning and lip-sync. Dubbed speech uses stock neural voices, and lip-sync is still simulated.
+- Live Dubbing has not been tested with a real microphone in every browser yet.
 - Uploading a replacement clone sample. It needs its own route, for example `POST /segments/<id>/speakers/<speaker_id>/sample`.
 - Accounts, multiple simultaneous editors and project deletion from the UI.
 - Cloud hosting. For public use, move the static front end to Netlify/Cloudflare Pages, Flask to Render/Railway/Fly.io or a small VPS, files to Cloudflare R2, and the database to Neon/Supabase; the laptop should only be used for development.

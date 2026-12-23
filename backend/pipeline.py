@@ -19,6 +19,8 @@ import content
 import db
 import media
 import serializers
+import ai
+from ai import recover as recover_ai
 
 
 _pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="voxnova-media")
@@ -36,6 +38,10 @@ def start():
         return
     _started = True
     recover()
+    try:
+        recover_ai()
+    except Exception:
+        traceback.print_exc()
     threading.Thread(target=_loop, name="voxnova-pipeline", daemon=True).start()
 
 
@@ -49,16 +55,47 @@ def _loop():
 
 
 def tick():
-    """Move the queue forward: finish processing, start waiting segments."""
+    """Move the queue forward: finish processing, start waiting segments.
+
+    The timed pipeline steps give the progress bar something meaningful to show.
+    When the real AI layer is on, a segment only moves to review after its AI
+    pass has finished (or fallen back to placeholders), so the editor never
+    opens on a half-written transcript.
+    """
+    started = []
     with _tick_lock:
         with db.cursor() as conn:
             now = serializers.now_ms()
-            conn.execute(
-                """UPDATE segments SET status='review', started_at=NULL
+            rows = conn.execute(
+                """SELECT id, ai FROM segments
                    WHERE status='processing' AND started_at IS NOT NULL
                      AND ? - started_at >= ?""",
                 (now, config.PIPELINE_MS)
-            )
+            ).fetchall()
+            for row in rows:
+                state = db.loads(row["ai"], {}) if row["ai"] else {}
+                if (config.AI_ENABLED and isinstance(state, dict)
+                        and state.get("status") in ("pending", "running")):
+                    # A crash or a hung provider must never hold a segment forever.
+                    touch = state.get("updated_at") or state.get("started_at") or 0
+                    if now - touch < config.AI_STALE_MS:
+                        continue
+                    state = {
+                        **state, "status": "fallback", "engine": "fallback",
+                        "reason": "The AI pass took too long and was skipped.",
+                        "finished_at": now, "updated_at": now,
+                    }
+                    state.pop("dub_pending", None)
+                    conn.execute(
+                        "UPDATE segments SET ai=? WHERE id=?",
+                        (db.dumps(state), row["id"])
+                    )
+                conn.execute(
+                    """UPDATE segments SET status='review', started_at=NULL
+                       WHERE id=? AND status='processing'""",
+                    (row["id"],)
+                )
+
             running = conn.execute(
                 "SELECT COUNT(*) FROM segments WHERE status='processing'"
             ).fetchone()[0]
@@ -73,11 +110,17 @@ def tick():
                     (free,)
                 ).fetchall()
                 for row in rows:
-                    conn.execute(
+                    changed = conn.execute(
                         """UPDATE segments SET status='processing', started_at=?
                            WHERE id=? AND status='waiting'""",
                         (now, row["id"])
                     )
+                    if changed.rowcount:
+                        started.append(row["id"])
+
+    for seg_id in started:
+        if ai.reset_prepare(seg_id):
+            ai.enqueue_prepare(seg_id)
 
 
 def recover():
@@ -200,7 +243,7 @@ def _split_job(project_id):
                      idx=excluded.idx, start=excluded.start, end=excluded.end,
                      status='waiting', started_at=NULL, error=NULL,
                      tracks=excluded.tracks, waveform=excluded.waveform,
-                     file=excluded.file""",
+                     file=excluded.file, ai='{}'""",
                 (seg_id, project_id, i + 1, start, end,
                  db.dumps(tracks), db.dumps(peaks), relative)
             )
@@ -243,6 +286,15 @@ def _export_wrapper(project_id):
                     export["progress"] = 0
                     export["downloads"] = []
                     export["error"] = str(exc)[:500]
+                    history = export.get("history") if isinstance(export.get("history"), list) else []
+                    history.insert(0, {
+                        "id": f"exp_{serializers.now_ms()}",
+                        "status": "error",
+                        "finished_at": serializers.iso(serializers.now_ms()),
+                        "options": export.get("options") or {},
+                        "error": str(exc)[:300],
+                    })
+                    export["history"] = history[:config.EXPORT_HISTORY_LIMIT]
                     conn.execute(
                         "UPDATE projects SET export=?, updated_at=? WHERE id=?",
                         (db.dumps(export), serializers.now_ms(), project_id)
@@ -299,6 +351,7 @@ def _export_job(project_id):
     slug = media.safe_slug(project["title"])
     res_label = "source" if str(resolution).lower() == "source" else str(resolution).lower()
     downloads = []
+    audio_sources = {}
     first_movie = None
 
     for lang in languages:
@@ -310,43 +363,83 @@ def _export_job(project_id):
         srt_path = export_dir / f"{slug}_{lang}.srt"
         cues = media.write_srt(lines, srt_path) if subtitles in ("srt", "burned") else 0
 
+        # Use the AI-dubbed audio only when every segment has a finished dub
+        # for this language. Otherwise keep the original audio and say so.
+        dub_parts = []
+        for segment in segments:
+            seg_ai = segment.get("ai") or {}
+            dubbed = seg_ai.get("dubbed") if isinstance(seg_ai.get("dubbed"), dict) else {}
+            pending = seg_ai.get("dub_pending") if isinstance(seg_ai.get("dub_pending"), dict) else {}
+            dub = dubbed.get(lang)
+            part = None
+            if isinstance(dub, dict) and dub.get("file") and lang not in pending:
+                candidate = config.STORAGE_DIR / dub["file"]
+                if candidate.exists():
+                    part = candidate
+            dub_parts.append(part)
+
+        use_dub = len(dub_parts) == len(files) and all(dub_parts)
+        source_files = files
+        dub_dir = export_dir / f".dub_{lang}"
+        if use_dub:
+            try:
+                dub_dir.mkdir(parents=True, exist_ok=True)
+                mixed = []
+                for index, (video_file, dub_file) in enumerate(zip(files, dub_parts)):
+                    target = dub_dir / f"{index:03d}.mp4"
+                    media.mux_segment_audio(
+                        video_file, dub_file, target, has_video=info["has_video"]
+                    )
+                    mixed.append(target)
+                source_files = mixed
+            except Exception as exc:
+                print(f"  dubbed audio for {lang} could not be prepared ({exc}); using original audio")
+                use_dub = False
+                source_files = files
+                shutil.rmtree(dub_dir, ignore_errors=True)
+
+        audio_has = has_audio or use_dub
+        audio_source = "dubbed audio" if use_dub else "original audio"
+        audio_sources[lang] = "dubbed" if use_dub else "original"
+
         movie_name = f"{slug}_{lang}_{res_label}.{fmt}"
         movie_path = export_dir / movie_name
         list_path = export_dir / f".concat_{lang}.txt"
         if can_copy:
             try:
-                media.concat_copy(files, movie_path, list_path)
+                media.concat_copy(source_files, movie_path, list_path)
             except media.MediaError:
                 # A rare file can still refuse a stream copy. Re-encode this one.
                 media.encode_movie(
-                    files, movie_path, list_path, resolution,
+                    source_files, movie_path, list_path, resolution,
                     subtitle_path=srt_path if subtitles == "burned" else None,
-                    has_audio=has_audio
+                    has_audio=audio_has
                 )
         else:
             media.encode_movie(
-                files, movie_path, list_path, resolution,
+                source_files, movie_path, list_path, resolution,
                 subtitle_path=srt_path if subtitles == "burned" else None,
-                has_audio=has_audio
+                has_audio=audio_has
             )
         list_path.unlink(missing_ok=True)
+        shutil.rmtree(dub_dir, ignore_errors=True)
         first_movie = first_movie or movie_path
 
         downloads.append(_download(
             f"movie-{lang}", "movie", lang,
             f"Movie · {config.LANGUAGES.get(lang, lang)} · {resolution} "
-            f"{fmt.upper()} · original audio",
+            f"{fmt.upper()} · {audio_source}",
             movie_name, movie_path
         ))
 
         audio_name = f"{slug}_{lang}_audio.{'wav' if audio_format == 'wav' else 'm4a'}"
         audio_path = export_dir / audio_name
-        media.extract_audio(movie_path, audio_path, audio_format, has_audio, duration)
+        media.extract_audio(movie_path, audio_path, audio_format, audio_has, duration)
         downloads.append(_download(
             f"audio-{lang}", "audio", lang,
             f"Audio · {config.LANGUAGES.get(lang, lang)} · "
             f"{'WAV 48 kHz 24-bit' if audio_format == 'wav' else 'AAC 256 kbps'} "
-            "· original mix",
+            f"· {'dubbed AI voices' if use_dub else 'original mix'}",
             audio_name, audio_path
         ))
 
@@ -357,20 +450,41 @@ def _export_job(project_id):
                 srt_path.name, srt_path
             ))
 
+    any_dubbed = any(value == "dubbed" for value in audio_sources.values())
     if include_stems and first_movie:
-        stem_name = f"{slug}_original_mix.wav"
+        stem_name = f"{slug}_final_mix.wav"
         stem_path = export_dir / stem_name
-        media.extract_audio(first_movie, stem_path, "wav", has_audio, duration)
+        media.extract_audio(
+            first_movie, stem_path, "wav", has_audio or any_dubbed, duration
+        )
+        stem_label = (
+            "Final mix stem · dubbed AI voices and original bed (not separated)"
+            if any_dubbed else
+            "Original mix stem · music + dialogue + effects (not separated)"
+        )
         downloads.append(_download(
-            "stems-all", "stems", None,
-            "Original mix stem · music + dialogue + effects (not separated)",
-            stem_name, stem_path
+            "stems-all", "stems", None, stem_label, stem_name, stem_path
         ))
 
+    finished = serializers.now_ms()
+    total_size = sum(item.get("size_bytes", 0) for item in downloads)
+    history = export.get("history") if isinstance(export.get("history"), list) else []
+    history.insert(0, {
+        "id": f"exp_{finished}",
+        "status": "ready",
+        "finished_at": serializers.iso(finished),
+        "options": options,
+        "languages": list(languages),
+        "audio": audio_sources,
+        "files": len(downloads),
+        "size_bytes": total_size,
+        "elapsed_ms": max(0, finished - int(export.get("started_at") or finished)),
+    })
     export["status"] = "ready"
     export["progress"] = 1
     export["downloads"] = downloads
     export["error"] = None
+    export["history"] = history[:config.EXPORT_HISTORY_LIMIT]
     with db.cursor() as conn:
         conn.execute(
             "UPDATE projects SET export=?, updated_at=? WHERE id=?",

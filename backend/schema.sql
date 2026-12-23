@@ -17,7 +17,10 @@ CREATE TABLE IF NOT EXISTS projects (
   ready             INTEGER NOT NULL DEFAULT 0,   -- 1 after the film has been split into segments
   segmenting        INTEGER NOT NULL DEFAULT 0,   -- 1 while ffmpeg is working
   error             TEXT,                     -- why splitting failed, if it did
-  export            TEXT NOT NULL DEFAULT '{}',   -- JSON: status, progress, options, downloads
+  export            TEXT NOT NULL DEFAULT '{}',   -- JSON: status, progress, options, downloads, history
+  characters        TEXT NOT NULL DEFAULT '[]',   -- JSON: cast sheet [{id, name, description, notes}]
+  glossary          TEXT NOT NULL DEFAULT '[]',   -- JSON: [{id, source, target, language, note, case_sensitive}]
+  qa                TEXT NOT NULL DEFAULT '{}',   -- JSON: reference evaluations and QA snapshots
   created_at        REAL NOT NULL,            -- milliseconds since 1970
   updated_at        REAL NOT NULL
 );
@@ -38,7 +41,8 @@ CREATE TABLE IF NOT EXISTS segments (
   waveform    TEXT NOT NULL DEFAULT '[]',     -- JSON: one peak per half second
   file        TEXT,                           -- relative to storage/, the segment video
   drafts      TEXT NOT NULL DEFAULT '{}',     -- JSON {lang: {lines, speakers, mix, lipsync_strength}}
-  line_state  TEXT NOT NULL DEFAULT '{}'      -- JSON {lineId: {kind, until}} while a line regenerates
+  line_state  TEXT NOT NULL DEFAULT '{}',     -- JSON {lineId: {kind, until}} while a line regenerates
+  ai          TEXT NOT NULL DEFAULT '{}'      -- JSON: real AI transcript, dubbed audio and diarization
 );
 
 CREATE INDEX IF NOT EXISTS idx_segments_project ON segments(project_id, idx);
@@ -50,3 +54,17 @@ CREATE TABLE IF NOT EXISTS uploads (
   total       INTEGER NOT NULL,
   received    TEXT NOT NULL DEFAULT '[]'      -- JSON array of piece numbers already on disk
 );
+
+CREATE TABLE IF NOT EXISTS screenings (
+  id            TEXT PRIMARY KEY,             -- scr_xxx
+  project_id    TEXT NOT NULL,
+  token         TEXT NOT NULL UNIQUE,         -- random public token in the share link
+  password_hash TEXT,                         -- NULL when the screening is open
+  password_salt TEXT,
+  created_at    REAL NOT NULL,
+  expires_at    REAL,                         -- NULL = never expires
+  revoked       INTEGER NOT NULL DEFAULT 0,
+  views         INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE INDEX IF NOT EXISTS idx_screenings_project ON screenings(project_id);

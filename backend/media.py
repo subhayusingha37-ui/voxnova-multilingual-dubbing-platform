@@ -320,6 +320,21 @@ def encode_movie(segment_files, out_path, list_path, resolution="Source",
     _run(args, cwd=Path(subtitle_path).parent if subtitle_path else None)
 
 
+def mux_segment_audio(video_path, audio_source, out_path, has_video=True):
+    """Replace a segment's audio with another file (for example its AI dub),
+    copying the picture and the new audio without re-encoding."""
+    args = [
+        config.FFMPEG, "-y", "-v", "error",
+        "-i", str(video_path), "-i", str(audio_source),
+    ]
+    if has_video:
+        args += ["-map", "0:v:0", "-c:v", "copy"]
+    else:
+        args += ["-vn"]
+    args += ["-map", "1:a:0", "-c:a", "copy", "-movflags", "+faststart", str(out_path)]
+    _run(args, timeout=180)
+
+
 def extract_audio(movie, out_path, audio_format="aac", has_audio=True, duration=0):
     """Save the film's audio as M4A (AAC) or WAV. Silent if the film has none."""
     if has_audio:

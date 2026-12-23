@@ -50,9 +50,15 @@ def _add_missing_columns(conn):
         "projects": {
             "source_name": "TEXT",
             "split_mode": "TEXT",
+            "characters": "TEXT NOT NULL DEFAULT '[]'",
+            "glossary": "TEXT NOT NULL DEFAULT '[]'",
+            "qa": "TEXT NOT NULL DEFAULT '{}'",
         },
         "uploads": {
             "filename": "TEXT",
+        },
+        "segments": {
+            "ai": "TEXT NOT NULL DEFAULT '{}'",
         },
     }
     for table, columns in wanted.items():

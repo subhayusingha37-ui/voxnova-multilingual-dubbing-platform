@@ -10,6 +10,7 @@ import { etaText, hms, percent } from '../ui/format.js';
 import { emptyState, errorState, skeletonRows } from '../ui/states.js';
 import { setCrumbs, setDocTitle } from '../ui/chrome.js';
 import { toast } from '../ui/toast.js';
+import { openDialog } from '../ui/dialog.js';
 import { AUTO_STAGES, LANGUAGES, SEGMENT_STATUS } from '../domain/constants.js';
 import { canOpen, nextSegment } from '../domain/rules.js';
 
@@ -149,6 +150,10 @@ export function renderOverview(ctx) {
           + `${total || '—'} segments of ${project.segment_minutes} min`),
         h('div', { class: 'row head-badges' }, badge(project.status, { kind: 'project' }))),
       h('div', { class: 'page-actions' },
+        h('button', { class: 'btn', type: 'button', onclick: openCastDialog },
+          icon('users', 14), 'Cast & glossary'),
+        h('a', { class: 'btn', href: `#/projects/${id}/qa` },
+          icon('activity', 14), 'QA dashboard'),
         next ? h('button', { class: 'btn primary', type: 'button', onclick: () => openSegment(next) },
           `Open segment ${next.index}`, icon('arrow', 14)) : null,
         h('button', {
@@ -156,6 +161,137 @@ export function renderOverview(ctx) {
           title: allApproved ? 'Merge the approved segments into the final movie' : `Approve all ${total} segments to unlock`,
           onclick: () => ctx.go(`/projects/${id}/export`)
         }, icon('download', 14), 'Merge & export')));
+  }
+
+  // ----- Cast sheet and glossary dialog -----
+
+  function castRow(character, index) {
+    return h('div', { class: 'cast-row', 'data-cast-id': character.id || `spk-${index + 1}` },
+      h('div', { class: 'cast-label' },
+        h('span', { class: 'code' }, `SPK ${index + 1}`),
+        h('span', { class: 'meta' }, `Speaker ${index + 1}`)),
+      h('input', {
+        class: 'input', 'data-cast-field': 'name', maxlength: 60,
+        value: character.name || '', placeholder: `Speaker ${index + 1}`,
+        'aria-label': `Speaker ${index + 1} name`
+      }),
+      h('input', {
+        class: 'input', 'data-cast-field': 'description', maxlength: 400,
+        value: character.description || '', placeholder: 'Role, age, tone of voice…',
+        'aria-label': `Speaker ${index + 1} description`
+      }),
+      h('input', {
+        class: 'input', 'data-cast-field': 'notes', maxlength: 400,
+        value: character.notes || '', placeholder: 'Pronunciation or delivery notes',
+        'aria-label': `Speaker ${index + 1} notes`
+      }));
+  }
+
+  function glossaryRow(entry = {}) {
+    const targets = state.project?.target_languages || [];
+    const languageSelect = h('select', {
+      class: 'select', 'data-gloss-field': 'language', 'aria-label': 'Glossary term language'
+    },
+      h('option', { value: '' }, 'Any language'),
+      targets.map(code => h('option', { value: code, selected: entry.language === code }, LANGUAGES[code] || code)));
+    languageSelect.value = entry.language || '';
+    const row = h('div', { class: 'gloss-row' },
+      h('input', {
+        class: 'input', 'data-gloss-field': 'source', maxlength: 120,
+        value: entry.source || '', placeholder: 'Source term (e.g. Kolkata)', 'aria-label': 'Source term'
+      }),
+      h('input', {
+        class: 'input', 'data-gloss-field': 'target', maxlength: 160,
+        value: entry.target || '', placeholder: 'Preferred translation', 'aria-label': 'Preferred translation'
+      }),
+      languageSelect,
+      h('input', {
+        class: 'input', 'data-gloss-field': 'note', maxlength: 200,
+        value: entry.note || '', placeholder: 'Note (optional)', 'aria-label': 'Glossary note'
+      }),
+      h('button', {
+        class: 'btn sm danger icon', type: 'button', 'aria-label': 'Remove term', title: 'Remove term',
+        onclick: () => row.remove()
+      }, icon('trash', 14)));
+    return row;
+  }
+
+  async function openCastDialog() {
+    const project = state.project;
+    if (!project) return;
+    const count = Math.max(1, Math.min(12, Number(project.speaker_count) || 3));
+    const cast = Array.isArray(project.characters) && project.characters.length
+      ? project.characters
+      : Array.from({ length: count }, (_, i) => ({
+          id: `spk-${i + 1}`, name: `Speaker ${i + 1}`, description: '', notes: ''
+        }));
+    const glossary = Array.isArray(project.glossary) ? project.glossary : [];
+    const castBox = h('div', { class: 'stack' }, cast.map(castRow));
+    const glossBox = h('div', { class: 'stack' }, glossary.map(glossaryRow));
+
+    const body = h('div', { class: 'stack-lg dialog-scroll' },
+      h('section', { class: 'stack' },
+        h('div', { class: 'row space wrap' },
+          h('h3', { class: 'section-title' }, icon('users', 16), 'Cast sheet'),
+          h('span', { class: 'hint' }, `${cast.length} speaker${cast.length === 1 ? '' : 's'} in this project`)),
+        castBox),
+      h('section', { class: 'stack' },
+        h('div', { class: 'row space wrap' },
+          h('h3', { class: 'section-title' }, icon('book', 16), 'Glossary'),
+          h('span', { class: 'hint' }, 'Protected names and phrases for translation and speech')),
+        glossBox,
+        h('p', { class: 'hint' },
+          'Use the exact source term from the film and the wording you want in the target language. '
+          + 'Leave the language on "Any language" to apply a term everywhere.'),
+        h('div', { class: 'row' },
+          h('button', {
+            class: 'btn sm', type: 'button',
+            onclick: () => {
+              const row = glossaryRow();
+              glossBox.append(row);
+              row.querySelector('input')?.focus();
+            }
+          }, icon('plus', 14), 'Add term'))));
+
+    const { action, values } = await openDialog({
+      title: 'Cast & glossary',
+      body,
+      size: 'lg',
+      actions: [
+        { label: 'Cancel', value: 'cancel' },
+        { label: 'Save changes', value: 'save', primary: true }
+      ],
+      collect: dialog => ({
+        characters: [...dialog.querySelectorAll('[data-cast-id]')].map(row => ({
+          id: row.dataset.castId,
+          name: row.querySelector('[data-cast-field="name"]').value,
+          description: row.querySelector('[data-cast-field="description"]').value,
+          notes: row.querySelector('[data-cast-field="notes"]').value
+        })),
+        glossary: [...dialog.querySelectorAll('.gloss-row')].map(row => ({
+          source: row.querySelector('[data-gloss-field="source"]').value,
+          target: row.querySelector('[data-gloss-field="target"]').value,
+          language: row.querySelector('[data-gloss-field="language"]').value,
+          note: row.querySelector('[data-gloss-field="note"]').value
+        }))
+      })
+    });
+    if (action !== 'save' || !values || ctx.signal.aborted) return;
+    try {
+      const [savedCast, savedGloss] = await Promise.all([
+        api.saveCharacters(id, values.characters),
+        api.saveGlossary(id, values.glossary)
+      ]);
+      if (ctx.signal.aborted) return;
+      state.project = {
+        ...state.project,
+        characters: savedCast.characters,
+        glossary: savedGloss.glossary
+      };
+      toast('Cast sheet and glossary saved.', { tone: 'ok' });
+    } catch (err) {
+      if (!ctx.signal.aborted) toast(err.message || 'The cast sheet could not be saved.', { tone: 'bad' });
+    }
   }
 
   function drawSummary() {

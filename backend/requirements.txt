@@ -1,1 +1,9 @@
+# Vox Nova backend dependencies.
+# Flask serves the site and API. The AI packages are free; no API keys.
+# If a package is missing the app still runs and uses simulated AI content.
 Flask>=3.0,<4.0
+faster-whisper>=1.0
+edge-tts>=6.1
+numpy>=1.26
+segno>=1.6
+flask-sock>=0.7

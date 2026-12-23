@@ -50,5 +50,26 @@ export const realApi = {
   saveTranscript: (id, payload) => request('PUT', `/segments/${id}/transcript`, { body: payload }),
   regenerate: (id, payload) => request('POST', `/segments/${id}/regenerate`, { body: payload }),
   approve: (id, payload) => request('POST', `/segments/${id}/approve`, { body: payload }),
-  reopen: id => request('POST', `/segments/${id}/reopen`)
+  reopen: id => request('POST', `/segments/${id}/reopen`),
+
+  // ----- Stage 2: AI providers -----
+  getAiProviders: () => request('GET', '/ai/providers'),
+
+  // ----- Cast sheet and glossary -----
+  getCharacters: id => request('GET', `/projects/${id}/characters`),
+  saveCharacters: (id, characters) => request('PUT', `/projects/${id}/characters`, { body: { characters } }),
+  getGlossary: id => request('GET', `/projects/${id}/glossary`),
+  saveGlossary: (id, glossary) => request('PUT', `/projects/${id}/glossary`, { body: { glossary } }),
+
+  // ----- QA dashboard -----
+  getQa: id => request('GET', `/projects/${id}/qa`),
+  uploadQaReference: (id, payload) => request('POST', `/projects/${id}/qa/reference`, { body: payload }),
+  evaluateQa: (id, payload) => request('POST', `/projects/${id}/qa/evaluate`, { body: payload }),
+
+  // ----- Screening Room -----
+  listScreenings: id => request('GET', `/projects/${id}/screenings`),
+  createScreening: (id, payload) => request('POST', `/projects/${id}/screenings`, { body: payload }),
+  revokeScreening: screeningId => request('POST', `/screenings/${screeningId}/revoke`),
+  getScreening: (token, key) => request('GET', `/screening/${token}${key ? `?key=${encodeURIComponent(key)}` : ''}`),
+  unlockScreening: (token, password) => request('POST', `/screening/${token}/unlock`, { body: { password } })
 };

@@ -8,9 +8,11 @@
 #   2. Run this test:
 #        python smoke_test.py "C:\path\to\film.mp4"
 #
-# It creates a project, uploads the film in pieces, edits and approves every
-# segment, exports, downloads every file, reopens a segment and retries it.
-# The test leaves its project in the server's storage.
+# It creates a project, uploads the film in pieces, checks the AI providers,
+# saves the cast sheet and glossary, edits and approves every segment, scores
+# the QA dashboard against a reference SRT, exports, downloads every file,
+# creates and closes a password-protected screening link, reopens a segment
+# and retries it. The test leaves its project in the server's storage.
 # ------------------------------------------------------------
 
 import json
@@ -49,6 +51,38 @@ def call(method, path, payload=None, headers=None, raw=None):
         except ValueError:
             parsed = body.decode("utf-8", "replace")
         raise RuntimeError(f"{method} {path} -> {error.code}: {parsed}") from None
+
+
+def expect_error(method, path, payload, status, code=None):
+    """Send a request that must fail, and return the JSON error body."""
+    data = None
+    headers = {}
+    if payload is not None:
+        data = json.dumps(payload).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    request = urllib.request.Request(BASE + path, data=data, method=method, headers=headers)
+    try:
+        with urllib.request.urlopen(request, timeout=120) as response:
+            body = response.read()
+            raise AssertionError(
+                f"{method} {path} should have failed with {status}, got {response.status}: {body[:200]!r}"
+            )
+    except urllib.error.HTTPError as error:
+        body = error.read()
+        try:
+            parsed = json.loads(body)
+        except ValueError:
+            parsed = {}
+        assert error.code == status, f"{method} {path}: expected {status}, got {error.code}: {parsed}"
+        if code:
+            assert parsed.get("code") == code, f"{method} {path}: expected code {code}, got {parsed}"
+        return parsed
+
+
+def fetch(path):
+    """GET a non-JSON response (file download, SVG). Returns (status, headers, bytes)."""
+    with urllib.request.urlopen(BASE + path, timeout=120) as response:
+        return response.status, dict(response.headers), response.read()
 
 
 def wait_for(description, function, timeout=300, interval=1.0):
@@ -126,6 +160,34 @@ def main():
     assert detail["speakers"], "no speakers"
     assert detail["voices"], "no voices"
     print(f"  detail: {len(detail['lines'])} lines, {len(detail['waveform'])} waveform peaks")
+    assert "dubbed_url" in detail["video"], detail["video"]
+
+    # AI provider status, cast sheet and glossary.
+    _, providers = call("GET", "/ai/providers")
+    for key in ("asr", "mt", "tts", "diarization", "comet"):
+        assert key in providers["providers"], key
+    assert "live" in providers and "tts_voices" in providers
+    print(f"  providers: AI {'on' if providers['ai_enabled'] else 'off'}, "
+          f"live {'ready' if providers['live']['available'] else 'simulated'}")
+
+    _, cast = call("PUT", f"/projects/{project_id}/characters", {"characters": [
+        {"id": "spk-1", "name": "Meera", "description": "The narrator", "notes": "Warm voice"},
+        {"id": "spk-2", "name": "Arjun", "description": "The rival", "notes": ""}
+    ]})
+    assert cast["characters"][0]["name"] == "Meera", cast
+    _, gloss = call("PUT", f"/projects/{project_id}/glossary", {"glossary": [
+        {"source": "Kolkata", "target": "Kolkata (Calcutta)", "language": "", "note": "Keep the city name"},
+        {"source": "Durga Puja", "target": "Durga Puja festival", "language": "en", "note": ""}
+    ]})
+    assert len(gloss["glossary"]) == 2 and gloss["glossary"][0]["source"] == "Kolkata", gloss
+    _, cast_again = call("GET", f"/projects/{project_id}/characters")
+    assert cast_again["characters"][1]["name"] == "Arjun", cast_again
+    _, gloss_again = call("GET", f"/projects/{project_id}/glossary")
+    assert gloss_again["glossary"][1]["target"] == "Durga Puja festival", gloss_again
+    print("  cast sheet and glossary saved")
+
+    # A screening link needs a finished export.
+    expect_error("POST", f"/projects/{project_id}/screenings", {"expires_hours": 24}, 409, "not_exported")
 
     # Save an edit, then approve with warnings.
     lines = [{
@@ -147,6 +209,38 @@ def main():
     })
     assert saved["status"] == "editing", saved
     print(f"  saved revision {saved['revision']}")
+
+    # QA dashboard: upload a reference SRT made from the lines, then score it.
+    def srt_time(seconds):
+        total_ms = max(0, int(round(seconds * 1000)))
+        hours, rest = divmod(total_ms, 3_600_000)
+        minutes, rest = divmod(rest, 60_000)
+        secs, millis = divmod(rest, 1000)
+        return f"{hours:02d}:{minutes:02d}:{secs:02d},{millis:03d}"
+
+    srt = "\n".join(
+        f"{index + 1}\n{srt_time(line['start'])} --> {srt_time(line['end'])}\n{line['translated_text']}\n"
+        for index, line in enumerate(lines)
+    )
+    _, qa = call("GET", f"/projects/{project_id}/qa")
+    assert qa["project"]["id"] == project_id and len(qa["languages"]) == 2, qa["project"]
+    assert qa["ai"]["segments"] == len(listing["segments"]), qa["ai"]
+    _, qa = call("POST", f"/projects/{project_id}/qa/reference", {
+        "language": "en", "name": "en-reference.srt", "text": srt
+    })
+    en = next(item for item in qa["languages"] if item["code"] == "en")
+    assert en["reference"] and en["reference"]["cues"] == len(lines), en["reference"]
+    _, qa = call("POST", f"/projects/{project_id}/qa/evaluate", {"language": "en"})
+    en = next(item for item in qa["languages"] if item["code"] == "en")
+    evaluation = en["evaluation"]
+    assert evaluation and evaluation["cues"] == len(lines), evaluation
+    assert 0.0 <= evaluation["wer"], evaluation["wer"]
+    assert 0.0 <= evaluation["bleu"] <= 100.0 and 0.0 <= evaluation["chrf"] <= 100.0, evaluation
+    assert evaluation["timing"]["compared"] == min(len(lines), evaluation["lines"]), evaluation["timing"]
+    assert evaluation["drift"] and evaluation["drift"]["lines"] == evaluation["lines"], evaluation["drift"]
+    expect_error("POST", f"/projects/{project_id}/qa/evaluate", {"language": "hi"}, 400, None)
+    print(f"  QA: WER {evaluation['wer']:.2%}, BLEU {evaluation['bleu']}, chrF {evaluation['chrf']}, "
+          f"exact {evaluation['exact_lines']}/{evaluation['lines']}")
 
     for segment in listing["segments"]:
         _, approved = call("POST", f"/segments/{segment['id']}/approve", {
@@ -188,6 +282,61 @@ def main():
         )
         print(f"  downloaded {download['filename']} ({len(body)} bytes)")
 
+    # Export history and AI coverage on the export screen.
+    _, live = call("GET", f"/projects/{project_id}/status")
+    history = live["export"].get("history") or []
+    assert history and history[0]["status"] == "ready", history[:1]
+    assert history[0].get("languages") == ["en", "hi"], history[0]
+    assert isinstance(history[0].get("audio"), dict) and set(history[0]["audio"]) == {"en", "hi"}, history[0]
+    ai_live = live.get("ai") or {}
+    assert ai_live.get("enabled") is True, ai_live
+    coverage = ai_live.get("languages") or {}
+    assert set(coverage) == {"en", "hi"} and all(
+        info["segments"] == len(listing["segments"]) for info in coverage.values()
+    ), coverage
+    print(f"  export history: {len(history)} entry, audio {history[0].get('audio')}")
+
+    # Screening Room: password lock, unlock key, gated public files, QR and close.
+    _, created = call("POST", f"/projects/{project_id}/screenings", {
+        "password": "curtain-call-42", "expires_hours": 24
+    })
+    screening = created["screening"]
+    token, screening_id = screening["token"], screening["id"]
+    assert screening["password_protected"] and not screening["revoked"], screening
+    assert screening["local_url"].endswith(f"/#/screening/{token}"), screening["local_url"]
+    assert screening["lan_url"] is None or screening["lan_url"].endswith(f"/#/screening/{token}"), screening
+
+    _, locked = call("GET", f"/screening/{token}")
+    assert locked["locked"] is True and locked["files"] == [], locked
+    expect_error("POST", f"/screening/{token}/unlock", {"password": "wrong"}, 403, "bad_password")
+    _, unlocked = call("POST", f"/screening/{token}/unlock", {"password": "curtain-call-42"})
+    key = unlocked["key"]
+    assert key and unlocked["expires_at"], unlocked
+
+    _, viewer = call("GET", f"/screening/{token}?key={key}")
+    assert viewer["locked"] is False and viewer["views"] >= 1, viewer
+    assert viewer["title"] == "Backend smoke test", viewer["title"]
+    kinds = {item["kind"] for item in viewer["files"]}
+    assert kinds <= {"movie", "subtitles"} and "movie" in kinds, viewer["files"]
+    assert all(not item["url"].startswith("/files/") for item in viewer["files"]), viewer["files"]
+
+    movie = next(item for item in viewer["files"] if item["kind"] == "movie" and item["language"] == "en")
+    expect_error("GET", f"/screening/{token}/file/{movie['id']}", None, 403, "password_required")
+    status, _, public_bytes = fetch(movie["url"] + f"?key={key}")
+    assert status == 200 and len(public_bytes) == movie["size_bytes"], (len(public_bytes), movie["size_bytes"])
+    print(f"  screening unlocked: {len(viewer['files'])} public files, movie {len(public_bytes)} bytes")
+
+    status, qr_headers, qr_body = fetch(f"/screening/{token}/qr.svg?target=local")
+    assert status == 200 and "image/svg+xml" in qr_headers.get("Content-Type", ""), qr_headers
+    assert b"<svg" in qr_body, qr_body[:80]
+
+    _, listed = call("GET", f"/projects/{project_id}/screenings")
+    assert any(item["id"] == screening_id for item in listed["screenings"]), listed
+    assert "lan_ip" in listed and "port" in listed
+    _, revoked = call("POST", f"/screenings/{screening_id}/revoke")
+    assert revoked["screening"]["revoked"] is True, revoked
+    expect_error("GET", f"/screening/{token}", None, 410, "revoked")
+
     # Reopen the first segment: later segments must lock again.
     call("POST", f"/segments/{first_id}/reopen")
     _, reopened = call("GET", f"/segments/{first_id}?lang=en")
@@ -222,7 +371,8 @@ def main():
     _, calm = call("GET", f"/segments/{first_id}?lang=en")
     assert calm["lines"][0]["voice_status"] == "ready", calm["lines"][0]
 
-    print("PASS: upload, split, edit, approve, export, download, reopen and retry.")
+    print("PASS: upload, split, providers, cast/glossary, QA, edit, approve, export, "
+          "download, screening, reopen and retry.")
 
 
 if __name__ == "__main__":

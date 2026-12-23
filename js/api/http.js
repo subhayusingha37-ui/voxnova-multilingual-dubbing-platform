@@ -9,6 +9,7 @@ export class ApiError extends Error {
     this.name = 'ApiError';
     this.status = status;
     this.body = body; // the JSON that Flask sent back, if any (for example a list of issues)
+    this.code = body?.code || null;   // short machine code, for example "not_exported"
   }
 }
 

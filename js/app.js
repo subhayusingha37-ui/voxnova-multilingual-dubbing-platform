@@ -11,16 +11,22 @@ import { renderOverview } from './screens/project-overview.js';
 import { renderEditor } from './screens/segment-editor.js';
 import { renderExport } from './screens/export.js';
 import { renderQueue } from './screens/queue.js';
+import { renderLive } from './screens/live.js';
+import { renderQa } from './screens/qa.js';
+import { renderScreening } from './screens/screening.js';
 import { resetMockDb } from './mock/mock-api.js';
 
 // Order matters: "/projects/new" must come before "/projects/:id"
 const routes = [
   { path: '/', nav: 'projects', screen: renderDashboard },
   { path: '/projects/new', nav: 'projects', screen: renderNewProject },
+  { path: '/projects/:id/qa', nav: 'projects', screen: renderQa },
   { path: '/projects/:id', nav: 'projects', screen: renderOverview },
   { path: '/projects/:id/export', nav: 'projects', screen: renderExport },
   { path: '/segments/:id', nav: 'projects', screen: renderEditor },
-  { path: '/queue', nav: 'queue', screen: renderQueue }
+  { path: '/queue', nav: 'queue', screen: renderQueue },
+  { path: '/live', nav: 'live', screen: renderLive },
+  { path: '/screening/:token', nav: null, screen: renderScreening }
 ];
 
 initTheme();

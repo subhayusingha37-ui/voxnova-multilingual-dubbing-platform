@@ -5,7 +5,10 @@
 from datetime import datetime, timezone
 
 import config
-from content import default_mix, default_speakers, make_lines, voices_for
+from content import (
+    default_mix, default_speakers, make_lines, normalize_characters,
+    normalize_glossary, project_speakers, voices_for,
+)
 from db import loads
 
 
@@ -39,7 +42,13 @@ def project_dict(row):
     export.setdefault("options", None)
     export.setdefault("downloads", [])
     export.setdefault("error", None)
+    export.setdefault("history", [])
     project["export"] = export
+    count = project.get("speaker_count") or 3
+    project["characters"] = normalize_characters(loads(project.get("characters"), []), count)
+    project["glossary"] = normalize_glossary(loads(project.get("glossary"), []))
+    qa = loads(project.get("qa"), {})
+    project["qa"] = qa if isinstance(qa, dict) else {}
     return project
 
 
@@ -51,6 +60,8 @@ def segment_dict(row):
     seg["waveform"] = loads(seg.get("waveform"), [])
     seg["drafts"] = loads(seg.get("drafts"), {})
     seg["line_state"] = loads(seg.get("line_state"), {})
+    ai = loads(seg.get("ai"), {})
+    seg["ai"] = ai if isinstance(ai, dict) else {}
     return seg
 
 
@@ -68,7 +79,7 @@ def seg_state(seg, now=None):
     now = now or now_ms()
     if seg["status"] == "processing" and seg.get("started_at"):
         progress = clamp01((now - seg["started_at"]) / config.PIPELINE_MS)
-        stage = next((key for key in config.STEPS if progress < config.RANGES[key]["end"]), None)
+        stage = next((key for key in config.STEPS if progress < config.RANGES[key]["end"]), config.STEPS[-1])
         return {"status": "processing", "stage": stage, "progress": progress}
     if seg["status"] == "failed":
         stage = (seg.get("error") or {}).get("stage")
@@ -141,16 +152,51 @@ def project_status(project, states):
 
 # ---------- Lines and approval rules ----------
 
+def _real_transcript(seg, lang):
+    ai = seg.get("ai") or {}
+    transcript = ai.get("transcript") if isinstance(ai, dict) else None
+    if not isinstance(transcript, dict):
+        return None
+    lines = transcript.get(lang)
+    return lines if isinstance(lines, list) and lines else None
+
+
+def base_lines_for(seg, lang, speaker_count=3):
+    """The automatic lines before drafts: the real AI transcript, or placeholders."""
+    real = _real_transcript(seg, lang)
+    if real:
+        out = []
+        for line in real:
+            if not isinstance(line, dict) or not line.get("id"):
+                continue
+            out.append({
+                "id": line["id"],
+                "speaker_id": line.get("speaker_id") or "spk-1",
+                "start": float(line.get("start") or 0),
+                "end": float(line.get("end") or 0),
+                "original_text": line.get("original_text") or "",
+                "translated_text": line.get("translated_text") or "",
+                "emotion": line.get("emotion") if line.get("emotion") in config.EMOTIONS else "neutral",
+                "emotion_intensity": max(0, min(100, int(line.get("emotion_intensity", 50) or 50))),
+                "voice_status": "ready",
+                "lipsync": line.get("lipsync") or {"status": "synced", "confidence": 1, "offset_ms": 0},
+            })
+        if out:
+            return out
+    return make_lines(seg["id"], seg["start"], seg["end"], speaker_count, lang)
+
+
 def lines_for(seg, lang, speaker_count=3):
     """The automatic transcript, with the saved draft laid over it.
 
-    Stage 1 has no speech model yet, so the transcript is generated from the
-    segment id and the target language. It is deterministic: reloading the
-    page or switching language never changes timings or speaker-owned marks.
-    Server-owned fields (voice_status, lipsync) always come from the generated
-    transcript, so a save can never fake a finished voice or lip-sync.
+    The automatic lines come from the real AI transcript when the Stage 2
+    provider layer succeeded, and from deterministic placeholders otherwise.
+    Server-owned fields (voice_status, lipsync) always come from the server,
+    so a save can never fake a finished voice or lip-sync. While the dubbed
+    voice for a language is still being generated, every line reports
+    voice_status "generating".
     """
-    base = make_lines(seg["id"], seg["start"], seg["end"], speaker_count, lang)
+    base = base_lines_for(seg, lang, speaker_count)
     draft = seg["drafts"].get(lang)
 
     if draft:
@@ -159,6 +205,7 @@ def lines_for(seg, lang, speaker_count=3):
         for saved in draft.get("lines", []):
             original = by_id.get(saved.get("id"), {})
             line = {**original, **saved}
+            line["original_text"] = saved.get("original_text") or original.get("original_text") or ""
             line["voice_status"] = original.get("voice_status", "ready")
             line["lipsync"] = original.get("lipsync", {"status": "synced", "confidence": 1, "offset_ms": 0})
             lines.append(line)
@@ -173,6 +220,12 @@ def lines_for(seg, lang, speaker_count=3):
         if busy.get("kind") == "lipsync":
             line["lipsync"] = {**line["lipsync"], "status": "pending"}
         else:
+            line["voice_status"] = "generating"
+
+    ai = seg.get("ai") or {}
+    pending = ai.get("dub_pending") if isinstance(ai, dict) else None
+    if isinstance(pending, dict) and lang in pending:
+        for line in lines:
             line["voice_status"] = "generating"
     return lines
 
@@ -263,6 +316,8 @@ def project_summary(conn, project):
         "segments_total": len(segments),
         "segments_approved": counts["approved"],
         "error": project.get("error"),
+        "characters": project.get("characters", []),
+        "glossary": project.get("glossary", []),
         "created_at": iso(project["created_at"]),
         "updated_at": iso(project["updated_at"])
     }
@@ -288,6 +343,37 @@ def segment_summary(seg, project, lang):
     }
 
 
+def ai_summary(seg, lang):
+    """Small, UI-friendly view of the segment's AI state (no full transcript)."""
+    ai = seg.get("ai") or {}
+    if not isinstance(ai, dict) or not ai:
+        return None
+    pending = ai.get("dub_pending") if isinstance(ai.get("dub_pending"), dict) else {}
+    failed = ai.get("dub_failed") if isinstance(ai.get("dub_failed"), dict) else {}
+    dubbed = ai.get("dubbed") if isinstance(ai.get("dubbed"), dict) else {}
+    transcript = ai.get("transcript") if isinstance(ai.get("transcript"), dict) else {}
+    return {
+        "status": ai.get("status"),
+        "engine": ai.get("engine"),
+        "reason": ai.get("reason"),
+        "asr": ai.get("asr"),
+        "diarization": ai.get("diarization"),
+        "providers": ai.get("providers"),
+        "translation_providers": ai.get("translation_providers"),
+        "glossary_hits": ai.get("glossary_hits"),
+        "translation_errors": ai.get("translation_errors"),
+        "transcript_languages": sorted(transcript.keys()),
+        "dubbed_languages": sorted(dubbed.keys()),
+        "dub_pending": sorted(pending.keys()),
+        "dub_failed": failed,
+        "language_dub": (
+            "ready" if lang in dubbed else
+            "generating" if lang in pending else
+            "failed" if lang in failed else "none"
+        ),
+    }
+
+
 def segment_detail(conn, seg, project, lang):
     state = seg_state(seg)
     draft = seg["drafts"].get(lang)
@@ -296,8 +382,24 @@ def segment_detail(conn, seg, project, lang):
     video = None
     if seg.get("file"):
         url = "/files/" + seg["file"]
-        # Until the dubbing pipeline writes a separate track, both modes play the same file.
-        video = {"original_url": url, "dubbed_url": url}
+        dubbed_url = url
+        ai = seg.get("ai") or {}
+        dubbed = ai.get("dubbed") if isinstance(ai.get("dubbed"), dict) else {}
+        pending = ai.get("dub_pending") if isinstance(ai.get("dub_pending"), dict) else {}
+        failed = ai.get("dub_failed") if isinstance(ai.get("dub_failed"), dict) else {}
+        dub = dubbed.get(lang)
+        if isinstance(dub, dict) and dub.get("file") and lang not in pending:
+            candidate = config.STORAGE_DIR / dub["file"]
+            if candidate.exists():
+                dubbed_url = "/files/" + dub["file"]
+        dub_status = "ready" if dubbed_url != url else (
+            "generating" if lang in pending else "failed" if lang in failed else "none"
+        )
+        video = {
+            "original_url": url,
+            "dubbed_url": dubbed_url,
+            "dub_status": dub_status,
+        }
 
     return {
         "id": seg["id"],
@@ -318,12 +420,13 @@ def segment_detail(conn, seg, project, lang):
         "approved_at": iso(seg["approved_at"]) if seg["approved_at"] else None,
         "video": video,
         "waveform": seg["waveform"],
-        "speakers": (draft or {}).get("speakers") or default_speakers(lang, project["speaker_count"]),
+        "speakers": project_speakers(project, lang, (draft or {}).get("speakers")),
         "voices": voices_for(lang),
         "lines": lines,
         "tracks": seg["tracks"],
         "mix": (draft or {}).get("mix") or default_mix(),
         "lipsync_strength": (draft or {}).get("lipsync_strength", 70),
+        "ai": ai_summary(seg, lang),
         "updated_at": iso(project["updated_at"])
     }
 
@@ -344,5 +447,6 @@ def export_view(project):
         "status": status,
         "progress": clamp01(progress),
         "downloads": export.get("downloads", []),
-        "error": export.get("error")
+        "error": export.get("error"),
+        "history": export.get("history", [])
     }

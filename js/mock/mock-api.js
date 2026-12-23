@@ -324,12 +324,107 @@ function finishExport(project) {
   project.export.status = 'ready';
   project.export.progress = 1;
   project.export.downloads = downloads;
+  const history = Array.isArray(project.export.history) ? project.export.history : [];
+  history.unshift({
+    id: `exp_${Date.now()}`,
+    status: 'ready',
+    finished_at: iso(Date.now()),
+    options: opts,
+    languages: [...opts.languages],
+    audio: Object.fromEntries(opts.languages.map(lang => [lang, 'original'])),
+    files: downloads.length,
+    size_bytes: downloads.reduce((sum, item) => sum + item.size_bytes, 0),
+    elapsed_ms: EXPORT_MS
+  });
+  project.export.history = history.slice(0, 20);
 }
 
 function exportView(project) {
   const e = project.export;
   const progress = e.status === 'rendering' ? clamp01((Date.now() - e.started_at) / EXPORT_MS) : e.status === 'ready' ? 1 : 0;
-  return { status: e.status, progress, downloads: e.downloads, error: e.error };
+  return { status: e.status, progress, downloads: e.downloads, error: e.error, history: e.history || [] };
+}
+
+function defaultCharacters(count) {
+  const n = Math.max(1, Math.min(12, Number(count) || 3));
+  return Array.from({ length: n }, (_, i) => ({
+    id: `spk-${i + 1}`, name: `Speaker ${i + 1}`, description: '', notes: ''
+  }));
+}
+
+function charactersFor(project) {
+  if (!Array.isArray(project.characters)) project.characters = defaultCharacters(project.speaker_count);
+  return project.characters;
+}
+
+function glossaryFor(project) {
+  if (!Array.isArray(project.glossary)) project.glossary = [];
+  return project.glossary;
+}
+
+function qaFor(project) {
+  if (!project.qa || typeof project.qa !== 'object') project.qa = { references: {}, evaluations: {} };
+  if (!project.qa.references) project.qa.references = {};
+  if (!project.qa.evaluations) project.qa.evaluations = {};
+  return project.qa;
+}
+
+function qaView(project) {
+  const qa = qaFor(project);
+  const total = project.segment_ids.length;
+  const languages = project.target_languages.map(code => {
+    const ref = qa.references[code] || null;
+    const evaluation = qa.evaluations[code] || null;
+    const linesCount = project.segment_ids.reduce((sum, sid) => sum + linesFor(db.segments[sid], code).length, 0);
+    return {
+      code,
+      name: LANGUAGES[code],
+      reference: ref ? { name: ref.name, uploaded_at: ref.uploaded_at, cues: ref.cues } : null,
+      evaluation,
+      drift: {
+        lines: linesCount, changed_lines: 0, edit_similarity: 100,
+        start_drift_ms: 0, max_start_drift_ms: 0, end_drift_ms: 0, max_end_drift_ms: 0
+      },
+      lines: linesCount,
+      ai_lines: 0
+    };
+  });
+  const zero = Object.fromEntries(project.target_languages.map(code => [code, 0]));
+  return {
+    project: {
+      id: project.id, title: project.title,
+      source_language: project.source_language, target_languages: project.target_languages
+    },
+    ai: {
+      enabled: false, segments: total, real: 0, fallback: 0, none: total, pending: 0,
+      asr: [], mt: [], tts: 'simulated', diarized: 0, speakers_detected: 0,
+      transcripts: { ...zero }, dubbed: { ...zero }
+    },
+    providers: {
+      asr: { name: 'faster-whisper', available: false },
+      mt: { name: 'Google translate', available: false },
+      tts: { name: 'edge-tts', available: false },
+      diarization: { name: 'Spectral k-means', available: false },
+      comet: { name: 'COMET', available: false, optional: true }
+    },
+    languages
+  };
+}
+
+function screeningView(row) {
+  const expired = Boolean(row.expires_at && Date.parse(row.expires_at) <= Date.now());
+  return { ...row, expired };
+}
+
+const mockKeys = new Map();
+
+function screeningUrl(row) {
+  const path = `#/screening/${row.token}`;
+  return {
+    url: `/${path}`,
+    local_url: `${location.origin}/${path}`,
+    lan_url: null
+  };
 }
 
 // ---------- The fake API ----------
@@ -457,7 +552,13 @@ export const mockApi = {
         error: seg.error
       })),
       stages: stageReport(rows.map(r => r.state)),
-      export: exportView(project)
+      export: exportView(project),
+      ai: {
+        enabled: false,
+        languages: Object.fromEntries(project.target_languages.map(code => [code, {
+          segments: project.segment_ids.length, dubbed: 0, transcript: 0, pending: 0, failed: 0
+        }]))
+      }
     };
   },
 
@@ -598,5 +699,245 @@ export const mockApi = {
     project.updated_at = Date.now();
     save();
     return { job_id: `job_${randomHex(6)}`, status: 'rendering' };
+  },
+
+  // ----- Stage 2: AI providers (demo mode is always simulated) -----
+  async getAiProviders() {
+    await delay();
+    return {
+      ai_enabled: false,
+      providers: {
+        asr: { name: 'faster-whisper', available: false, model: 'base', note: 'Demo mode uses simulated transcripts.' },
+        mt: { name: 'Google translate', available: false, fallbacks: ['MyMemory'], note: 'Demo mode uses simulated translations.' },
+        tts: { name: 'edge-tts', available: false, note: 'Demo mode uses simulated voices.' },
+        diarization: { name: 'Spectral k-means', available: false, note: 'Demo mode uses simulated speakers.' },
+        comet: { name: 'COMET', available: false, optional: true, note: 'Optional translation quality model.' }
+      },
+      tts_voices: {},
+      languages: Object.keys(LANGUAGES),
+      live: { available: false, websocket: false }
+    };
+  },
+
+  // ----- Cast sheet and glossary -----
+  async getCharacters(projectId) {
+    await delay();
+    const project = findProject(projectId);
+    return { characters: charactersFor(project) };
+  },
+
+  async saveCharacters(projectId, characters) {
+    await delay();
+    const project = findProject(projectId);
+    const count = Math.max(1, Math.min(12, Number(project.speaker_count) || 3));
+    project.characters = (Array.isArray(characters) ? characters : []).slice(0, count).map((c, i) => ({
+      id: c.id || `spk-${i + 1}`,
+      name: String(c.name || `Speaker ${i + 1}`).trim().slice(0, 60) || `Speaker ${i + 1}`,
+      description: String(c.description || '').trim().slice(0, 400),
+      notes: String(c.notes || '').trim().slice(0, 400)
+    }));
+    project.updated_at = Date.now();
+    save();
+    return { characters: project.characters };
+  },
+
+  async getGlossary(projectId) {
+    await delay();
+    const project = findProject(projectId);
+    return { glossary: glossaryFor(project) };
+  },
+
+  async saveGlossary(projectId, glossary) {
+    await delay();
+    const project = findProject(projectId);
+    const seen = new Set();
+    project.glossary = (Array.isArray(glossary) ? glossary : [])
+      .map(g => {
+        const source = String(g.source || '').trim().slice(0, 120);
+        const target = String(g.target || '').trim().slice(0, 160);
+        const language = String(g.language || '').trim();
+        return {
+          id: String(g.id || `g-${seen.size + 1}`).slice(0, 24),
+          source,
+          target,
+          language: language in LANGUAGES ? language : '',
+          note: String(g.note || '').trim().slice(0, 200),
+          case_sensitive: Boolean(g.case_sensitive)
+        };
+      })
+      .filter(g => g.source && g.target && g.source.toLowerCase() !== g.target.toLowerCase())
+      .slice(0, 200);
+    project.updated_at = Date.now();
+    save();
+    return { glossary: project.glossary };
+  },
+
+  // ----- QA dashboard -----
+  async getQa(projectId) {
+    await delay();
+    tick();
+    return qaView(findProject(projectId));
+  },
+
+  async uploadQaReference(projectId, payload) {
+    await delay();
+    const project = findProject(projectId);
+    const lang = payload.language;
+    if (!project.target_languages.includes(lang)) throw new ApiError('Choose a target language.', 400);
+    const blocks = String(payload.text || '').trim().split(/\r?\n\s*\r?\n/).filter(Boolean);
+    const cues = blocks.map(block => {
+      const lines = block.split(/\r?\n/).filter(Boolean);
+      const timed = lines.findIndex(line => line.includes('-->'));
+      if (timed < 0) return null;
+      const match = lines[timed].match(/(\d+):(\d+):(\d+)[,.](\d+)\s*-->\s*(\d+):(\d+):(\d+)[,.](\d+)/);
+      if (!match) return null;
+      const toSec = (h, m, s, ms) => Number(h) * 3600 + Number(m) * 60 + Number(s) + Number(ms) / 1000;
+      return {
+        start: toSec(match[1], match[2], match[3], match[4]),
+        end: toSec(match[5], match[6], match[7], match[8]),
+        text: lines.slice(timed + 1).join(' ')
+      };
+    }).filter(Boolean);
+    if (!cues.length) throw new ApiError('No subtitle cues were found. Upload an .srt file with timed lines.', 400);
+    const qa = qaFor(project);
+    qa.references[lang] = { name: payload.name || 'reference.srt', uploaded_at: new Date().toISOString(), cues };
+    project.updated_at = Date.now();
+    save();
+    return qaView(project);
+  },
+
+  async evaluateQa(projectId, payload = {}) {
+    await delay();
+    const project = findProject(projectId);
+    const qa = qaFor(project);
+    const targets = payload.language ? [payload.language] : project.target_languages;
+    let ran = 0;
+    for (const lang of targets) {
+      const ref = qa.references[lang];
+      if (!ref?.cues?.length) continue;
+      const lines = project.segment_ids.flatMap(sid => linesFor(db.segments[sid], lang));
+      if (!lines.length) continue;
+      const hyp = lines.map(l => l.translated_text || '').join(' ').trim();
+      const reference = ref.cues.map(c => c.text || '').join(' ').trim();
+      const exact = ref.cues.filter((cue, i) => (lines[i]?.translated_text || '').trim() === (cue.text || '').trim()).length;
+      qa.evaluations[lang] = {
+        cues: ref.cues.length,
+        lines: lines.length,
+        evaluated_at: new Date().toISOString(),
+        wer: reference === hyp ? 0 : 0.25,
+        bleu: reference === hyp ? 100 : 42.5,
+        chrf: reference === hyp ? 100 : 61.2,
+        exact_lines: exact,
+        comet: null,
+        timing: { compared: Math.min(ref.cues.length, lines.length), start_offset_ms: 0, end_offset_ms: 0, max_offset_ms: 0, overlap: 1 },
+        drift: { lines: lines.length, changed_lines: 0, edit_similarity: 100, start_drift_ms: 0, max_start_drift_ms: 0, end_drift_ms: 0, max_end_drift_ms: 0 }
+      };
+      ran++;
+    }
+    if (!ran) throw new ApiError('Upload a reference SRT first.', 400);
+    project.updated_at = Date.now();
+    save();
+    return qaView(project);
+  },
+
+  // ----- Screening Room -----
+  async listScreenings(projectId) {
+    await delay();
+    const project = findProject(projectId);
+    const rows = Object.values(db.screenings || {})
+      .filter(row => row.project_id === projectId)
+      .sort((a, b) => String(b.created_at).localeCompare(String(a.created_at)))
+      .map(row => {
+        const { password: _pw, ...rest } = row;
+        return screeningView({ ...rest, ...screeningUrl(row) });
+      });
+    return { screenings: rows, lan_ip: null, port: 8080 };
+  },
+
+  async createScreening(projectId, payload = {}) {
+    await delay();
+    const project = findProject(projectId);
+    if (project.export.status !== 'ready') throw new ApiError('Render the export first.', 409, { code: 'not_exported' });
+    const password = String(payload.password || '').trim();
+    const now = Date.now();
+    const hours = Math.max(0, Math.min(24 * 365, Number(payload.expires_hours ?? 24)));
+    const token = randomHex(12);
+    const row = {
+      id: `scr_${randomHex(8)}`,
+      project_id: projectId,
+      token,
+      password_protected: Boolean(password),
+      password,
+      created_at: iso(now),
+      expires_at: hours > 0 ? iso(now + hours * 3600 * 1000) : null,
+      revoked: false,
+      views: 0
+    };
+    if (!db.screenings) db.screenings = {};
+    db.screenings[row.id] = row;
+    save();
+    const { password: _pw, ...rest } = row;
+    return { screening: screeningView({ ...rest, ...screeningUrl(row) }) };
+  },
+
+  async revokeScreening(screeningId) {
+    await delay();
+    const row = Object.values(db.screenings || {}).find(item => item.id === screeningId);
+    if (!row) throw new ApiError('Screening link not found.', 404);
+    row.revoked = true;
+    save();
+    const { password: _pw, ...rest } = row;
+    return { screening: screeningView({ ...rest, ...screeningUrl(row) }) };
+  },
+
+  async getScreening(token, key) {
+    await delay();
+    const row = Object.values(db.screenings || {}).find(item => item.token === token);
+    if (!row) throw new ApiError('This screening link is not valid.', 404, { code: 'not_found' });
+    if (row.revoked) throw new ApiError('This screening has been closed by the owner.', 410, { code: 'revoked' });
+    if (row.expires_at && Date.parse(row.expires_at) <= Date.now()) {
+      throw new ApiError('This screening link has expired.', 410, { code: 'expired' });
+    }
+    const project = db.projects[row.project_id];
+    const protectedFlag = Boolean(row.password_protected);
+    const unlocked = !protectedFlag || (key && mockKeys.get(key)?.id === row.id && mockKeys.get(key).until > Date.now());
+    const locked = !unlocked;
+    if (!locked) row.views = (row.views || 0) + 1;
+    const files = [];
+    if (!locked && project?.export?.status === 'ready') {
+      for (const item of project.export.downloads || []) {
+        if (item.kind !== 'movie' && item.kind !== 'subtitles') continue;
+        files.push({
+          id: item.id, kind: item.kind, language: item.language,
+          label: item.label, filename: item.filename, size_bytes: item.size_bytes,
+          url: item.url, demo: true
+        });
+      }
+    }
+    save();
+    return {
+      token, locked, title: project?.title || 'Screening',
+      project_title: project?.title || '', source_language: project?.source_language || null,
+      target_languages: project?.target_languages || [], duration_seconds: project?.duration_seconds || 0,
+      created_at: row.created_at, expires_at: row.expires_at,
+      password_protected: protectedFlag, views: row.views || 0,
+      files, export_ready: project?.export?.status === 'ready'
+    };
+  },
+
+  async unlockScreening(token, password) {
+    await delay();
+    const row = Object.values(db.screenings || {}).find(item => item.token === token);
+    if (!row) throw new ApiError('This screening link is not valid.', 404, { code: 'not_found' });
+    if (row.revoked) throw new ApiError('This screening has been closed by the owner.', 410, { code: 'revoked' });
+    if (row.expires_at && Date.parse(row.expires_at) <= Date.now()) {
+      throw new ApiError('This screening link has expired.', 410, { code: 'expired' });
+    }
+    if (row.password_protected && String(password || '').trim() !== row.password) {
+      throw new ApiError('That password is not right.', 403, { code: 'bad_password' });
+    }
+    const key = randomHex(48);
+    mockKeys.set(key, { id: row.id, until: Date.now() + 6 * 3600 * 1000 });
+    return { key, expires_at: iso(Date.now() + 6 * 3600 * 1000) };
   }
 };

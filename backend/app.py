@@ -19,7 +19,7 @@ from flask import Flask, jsonify, request, send_from_directory
 import config
 import db
 import pipeline
-from api import bp
+from api import bp, sock
 from errors import ApiError
 
 
@@ -31,6 +31,8 @@ def create_app():
     app.json.sort_keys = False
 
     app.register_blueprint(bp)
+    if sock is not None:
+        sock.init_app(app)
 
     # ----- The website files -----
     @app.get("/")
@@ -63,13 +65,13 @@ def create_app():
 
     @app.errorhandler(404)
     def not_found(error):
-        if request.path.startswith(("/projects", "/segments", "/files", "/health")):
+        if request.path.startswith(("/projects", "/segments", "/files", "/health", "/ai", "/screening", "/screenings", "/ws")):
             return jsonify({"error": "Not found."}), 404
         return error
 
     @app.errorhandler(405)
     def bad_method(error):
-        if request.path.startswith(("/projects", "/segments", "/files", "/health")):
+        if request.path.startswith(("/projects", "/segments", "/files", "/health", "/ai", "/screening", "/screenings", "/ws")):
             return jsonify({"error": "That method is not allowed here."}), 405
         return error
 
@@ -112,10 +114,14 @@ app = create_app()
 if __name__ == "__main__":
     print()
     print("  Vox Nova server")
-    print(f"  Website + API : http://{config.HOST}:{config.PORT}")
+    print(f"  Local website : http://127.0.0.1:{config.PORT}")
+    lan = config.lan_ip()
+    if config.HOST == "0.0.0.0" and lan:
+        print(f"  Same Wi-Fi    : http://{lan}:{config.PORT}  (share links and QR codes)")
     print(f"  Storage       : {config.STORAGE_DIR}")
     print(f"  Pipeline      : {config.PIPELINE_MS / 1000:.0f}s per segment, "
           f"{config.WORKERS} at a time")
+    print(f"  Real AI       : {'on (faster-whisper, Google translate, edge-tts)' if config.AI_ENABLED else 'off (simulated)'}")
     print("  Press Ctrl+C to stop.")
     print()
     check_tools()

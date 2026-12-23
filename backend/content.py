@@ -68,6 +68,103 @@ def default_mix():
     }
 
 
+# ---------- Cast sheet and glossary (project level) ----------
+
+def default_characters(count=3):
+    count = max(1, min(12, int(count or 3)))
+    return [
+        {"id": f"spk-{i + 1}", "name": f"Speaker {i + 1}", "description": "", "notes": ""}
+        for i in range(count)
+    ]
+
+
+def normalize_characters(raw, count=3):
+    """Keep spk-1..spk-<count> always present, plus any extra named characters."""
+    count = max(1, min(12, int(count or 3)))
+    by_id = {}
+    if isinstance(raw, list):
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            cid = str(item.get("id") or "").strip()[:24]
+            if not cid:
+                continue
+            by_id[cid] = {
+                "id": cid,
+                "name": str(item.get("name") or "").strip()[:60] or f"Speaker {len(by_id) + 1}",
+                "description": str(item.get("description") or "").strip()[:400],
+                "notes": str(item.get("notes") or "").strip()[:400],
+            }
+    out = []
+    seen = set()
+    for char in default_characters(count):
+        out.append(by_id.get(char["id"], char))
+        seen.add(char["id"])
+    for cid, char in by_id.items():
+        if cid not in seen and len(out) < 12:
+            out.append(char)
+    return out
+
+
+def project_speakers(project, lang, draft_speakers=None):
+    """The segment's speakers: draft voice settings + names from the cast sheet."""
+    count = max(1, min(12, int(project.get("speaker_count") or 3)))
+    characters = {c["id"]: c for c in normalize_characters(project.get("characters"), count)}
+    draft = {
+        s.get("id"): s for s in (draft_speakers or [])
+        if isinstance(s, dict) and s.get("id")
+    }
+    out = []
+    for speaker in default_speakers(lang, count):
+        merged = {**speaker, **draft.get(speaker["id"], {})}
+        char = characters.get(speaker["id"])
+        if char:
+            merged["name"] = char["name"]
+            merged["description"] = char.get("description", "")
+            merged["notes"] = char.get("notes", "")
+        out.append(merged)
+    known = {s["id"] for s in out}
+    for sid, speaker in draft.items():
+        if sid not in known:
+            out.append(speaker)
+    return out
+
+
+def normalize_glossary(raw):
+    """Glossary entries: source term, preferred translation for a target language."""
+    out = []
+    if not isinstance(raw, list):
+        return out
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        source = str(item.get("source") or "").strip()[:120]
+        target = str(item.get("target") or "").strip()[:160]
+        if not source or not target or source.lower() == target.lower():
+            continue
+        language = str(item.get("language") or "").strip()
+        out.append({
+            "id": str(item.get("id") or f"g-{len(out) + 1}")[:24],
+            "source": source,
+            "target": target,
+            "language": language if language in config.LANGUAGES else "",
+            "note": str(item.get("note") or "").strip()[:200],
+            "case_sensitive": bool(item.get("case_sensitive")),
+        })
+        if len(out) >= 200:
+            break
+    return out
+
+
+def glossary_for(glossary, lang):
+    """Entries that apply to one target language (blank language = every language)."""
+    return [
+        entry for entry in (glossary or [])
+        if entry.get("source") and entry.get("target")
+        and entry.get("language", "") in ("", lang)
+    ]
+
+
 def make_lines(seg_id, start, end, speaker_count=3, lang="en"):
     """A placeholder transcript with real timings, so the editor is usable.
 
